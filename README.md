@@ -20,3 +20,6 @@ Ivan 賽馬數據程式，布甸協助撰寫。全部只用 Python 標準庫，�
   - 運行：`python3 hkjc_windtracker.py [輸出目錄] [--watch 60]`
   - 輸出：`hkjc_windtracker_YYYYMMDD.csv`，append 自動去重
   - API 有查詢白名單，內嵌查詢唔好改欄位
+- `hkjc_draw_stats.py` — 檔位統計爬蟲入 CSV（408組合，Year係累計唔好相加）
+- `singtao_racing_collect.py` — 星島晨操動態+馬圈快訊收集（--full全文版只供個人閱讀，唔好上載公開repo）
+- `hkjc_syndicates.py` — 馬會註冊團體名單PDF抽取入CSV（需poppler pdftotext）

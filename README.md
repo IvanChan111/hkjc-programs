@@ -16,3 +16,7 @@ Ivan 賽馬數據程式，布甸協助撰寫。全部只用 Python 標準庫，�
 ## 注意
 
 觀察研究用途。未滿 18 歲不得投注。爬蟲請節制頻率，唔好加重網站負荷。
+- `hkjc_windtracker.py` — 爬風向追蹤 API 入 CSV（沙田+跑馬地各4測風點+氣象站）
+  - 運行：`python3 hkjc_windtracker.py [輸出目錄] [--watch 60]`
+  - 輸出：`hkjc_windtracker_YYYYMMDD.csv`，append 自動去重
+  - API 有查詢白名單，內嵌查詢唔好改欄位

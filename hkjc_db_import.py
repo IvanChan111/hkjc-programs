@@ -5,9 +5,12 @@
   python3 hkjc_db_import.py --stable 蔡約翰 [--db 路徑]
   python3 hkjc_db_import.py --csv hkjc_syndicates_20261215.csv
   python3 hkjc_db_import.py --stable 蔡約翰 --csv 團體.csv
+  python3 hkjc_db_import.py --racecard 2027/01/01 ST 11
+  python3 hkjc_db_import.py --racecard 2027/01/01 ST        # 全日
 
 來源：馬會 listbystable（廄內馬名單）、馬匹往績頁（近三季）、
-傷患紀錄頁（ovehorse）、晨操紀錄頁（trackworkresult）＋試閘結果頁（btresult）。
+傷患紀錄頁（ovehorse）、晨操紀錄頁（trackworkresult）＋試閘結果頁（btresult）、
+排位表（racecard，含配備變動同優先參賽次序：+王牌、*優先出賽）。
 只用標準函式庫；逐個請求加 0.5 秒延遲，節制流量。
 數據庫檔唔入公開 repo（個人分析用）。
 """
@@ -49,6 +52,11 @@ CREATE TABLE IF NOT EXISTS syndicates(
   syndicate_zh TEXT, syndicate_en TEXT, role TEXT, name_zh TEXT,
   name_en TEXT, info_date TEXT,
   PRIMARY KEY(syndicate_zh, role, name_zh, name_en, info_date));
+CREATE TABLE IF NOT EXISTS race_entries(
+  race_date TEXT, venue TEXT, race_no INTEGER, horse_id TEXT,
+  horse_no INTEGER, draw INTEGER, weight INTEGER, jockey TEXT, trainer TEXT,
+  gear TEXT, gear_changes TEXT, priority TEXT, priority_label TEXT,
+  PRIMARY KEY(race_date, venue, race_no, horse_id));
 """
 
 # 練馬師中文名 -> TrainerId；頁面連結可補齊，蔡約翰係當前頁所以硬編
@@ -208,16 +216,117 @@ def import_syndicates_csv(conn, path):
     return n
 
 
+GEAR_NAMES = {'B': '眼罩', 'BO': '單邊眼罩', 'BL': '左邊防斜跑刺墊',
+              'BR': '右邊防斜跑刺墊', 'BK': '閘氈', 'CC': '喉托',
+              'CO': '單邊羊毛面箍', 'CP': '羊毛面箍', 'E': '耳塞',
+              'H': '頭罩', 'P': '防沙眼罩', 'PC': '半掩防沙眼罩',
+              'PS': '單邊半掩防沙眼罩', 'SB': '羊毛額箍', 'SR': '鼻箍',
+              'TT': '綁繫舌帶', 'V': '開縫眼罩', 'VO': '單邊開縫眼罩',
+              'XB': '交叉鼻箍'}
+
+
+def gear_changes(gear):
+    """排位表配備代號：1首次、2重戴、-除去。回傳變動文字清單。"""
+    out = []
+    for tok in str(gear or '').split('/'):
+        m = re.fullmatch(r'([A-Z]+)(1|2|-)?', tok.strip())
+        if not m or not m.group(2):
+            continue
+        name = GEAR_NAMES.get(m.group(1), m.group(1))
+        act = {'1': '首次', '2': '重戴', '-': '除去'}[m.group(2)]
+        out.append(f'{act}{name}')
+    return out
+
+
+def priority_label(priority):
+    """優先參賽次序：+王牌、*獲得優先出賽、數字練馬師次序。"""
+    p = str(priority or '').strip()
+    labels = []
+    if '+' in p:
+        labels.append('王牌')
+    if '*' in p:
+        labels.append('優先出賽')
+    num = re.search(r'\d+', p)
+    if num:
+        labels.append(f'練馬師優先次序{num.group()}')
+    return '、'.join(labels)
+
+
+def racecard_runners(date, venue, race_no):
+    """排位表正選馬（27欄行）；後備馬係另一張細表，唔入庫。"""
+    page = get(BASE + f'racecard?racedate={date}&Racecourse={venue}&RaceNo={race_no}')
+    out = []
+    for row in re.findall(r'<tr[^>]*>(.*?)</tr>', page, re.S):
+        m = re.search(r'horseid=(HK_\d+_[A-Z]\d+)"[^>]*>([^<]+)</a>', row)
+        if not m:
+            continue
+        cs = cells(row)
+        if len(cs) == 27:  # 正選
+            out.append(dict(hid=m.group(1), name=m.group(2), no=_int(cs[0]),
+                            weight=_int(cs[5]), jockey=cs[6], draw=_int(cs[8]),
+                            trainer=cs[9], priority=cs[20], gear=cs[22]))
+    out.sort(key=lambda r: r['no'] or 0)
+    return out
+
+
+def import_racecard(conn, date, venue, race_no=None):
+    """入排位表到 race_entries；race_no=None 即全日（逐場至冇正選為止）。"""
+    iso_date = date.replace('/', '-')
+    races = [race_no] if race_no else list(range(1, 13))
+    total = 0
+    for rn in races:
+        runners = racecard_runners(date, venue, rn)
+        if not runners:
+            if race_no:
+                raise SystemExit(f'{date} {venue} 第{rn}場搵唔到正選馬，檢查日期/場地/場次')
+            if total:
+                break  # 全日：場次連續，冇正選即完
+            continue
+        for r in runners:
+            conn.execute(
+                'INSERT OR REPLACE INTO race_entries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (iso_date, venue, rn, r['hid'], r['no'], r['draw'], r['weight'],
+                 r['jockey'], r['trainer'], r['gear'],
+                 '、'.join(gear_changes(r['gear'])), r['priority'],
+                 priority_label(r['priority'])))
+        conn.commit()
+        total += len(runners)
+        ace = sum(1 for r in runners if '+' in r['priority'])
+        pri = sum(1 for r in runners if '*' in r['priority'])
+        chg = sum(1 for r in runners if gear_changes(r['gear']))
+        print(f'{iso_date} {venue} 第{rn}場 入庫 {len(runners)} 匹'
+              f'（王牌{ace}、優先出賽{pri}、配備變動{chg}）', flush=True)
+    if not total:
+        raise SystemExit(f'{date} {venue} 全日搵唔到正選馬，檢查日期/場地')
+    return total
+
+
 def main():
     ap = argparse.ArgumentParser(description='HKJC SQLite 匯入（逐個馬房）')
     ap.add_argument('--stable', help='練馬師中文名，例如 蔡約翰')
     ap.add_argument('--csv', help='團體名單 CSV 路徑')
+    ap.add_argument('--racecard', nargs='+', metavar='ARG',
+                    help='排位表入庫：日期 場地 [場次]，例如 2027/01/01 ST 11；'
+                         '唔俾場次即全日')
     ap.add_argument('--db', default=os.path.normpath(DEFAULT_DB), help='數據庫路徑')
     args = ap.parse_args()
-    if not args.stable and not args.csv:
-        ap.error('要俾 --stable 或 --csv')
+    if not args.stable and not args.csv and not args.racecard:
+        ap.error('要俾 --stable、--csv 或 --racecard')
     conn = sqlite3.connect(args.db)
     conn.executescript(SCHEMA)
+    if args.racecard:
+        if len(args.racecard) not in (2, 3):
+            ap.error('--racecard 要俾：日期 場地 [場次]')
+        rc_date = args.racecard[0].replace('-', '/')
+        if not re.fullmatch(r'\d{4}/\d{2}/\d{2}', rc_date):
+            ap.error('--racecard 日期格式要 YYYY/MM/DD')
+        rc_venue = args.racecard[1].upper()
+        if rc_venue not in ('ST', 'HV'):
+            ap.error('--racecard 場地要 ST 或 HV')
+        rc_race = _int(args.racecard[2]) if len(args.racecard) == 3 else None
+        if len(args.racecard) == 3 and not rc_race:
+            ap.error('--racecard 場次要係數字')
+        import_racecard(conn, rc_date, rc_venue, rc_race)
     if args.csv:
         print(f'團體 CSV 匯入 {import_syndicates_csv(conn, args.csv)} 行（新行）')
     if args.stable:
@@ -238,7 +347,8 @@ def main():
               f'往績 {tot[0]} 行、傷病新行 {tot[1]}、試閘 {tot[2]} 行（有評語 {tot[3]}）')
         if failures:
             print('失敗清單：', failures)
-    for t in ('horses', 'past_performance', 'vet_records', 'trials', 'syndicates'):
+    for t in ('horses', 'past_performance', 'vet_records', 'trials', 'syndicates',
+              'race_entries'):
         print(t, conn.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0])
     conn.close()
 

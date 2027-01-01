@@ -40,7 +40,7 @@ def race_runners(date, venue, race):
             out.append(dict(no=int(cs[0]), name=m.group(2), hid=m.group(1),
                             brand=cs[4], weight=cs[5], jockey=cs[6], draw=cs[8],
                             trainer=cs[9], rating=cs[11], age=cs[16], gear=cs[22],
-                            owner=cs[23], sire=cs[24]))
+                            priority=cs[20], owner=cs[23], sire=cs[24]))
     out.sort(key=lambda r: r['no'])
     return out
 
@@ -284,6 +284,62 @@ def waterline_info(r, date):
     return badges, sources
 
 
+GEAR_NAMES = {'B': '眼罩', 'BO': '單邊眼罩', 'BL': '左邊防斜跑刺墊',
+              'BR': '右邊防斜跑刺墊', 'BK': '閘氈', 'CC': '喉托',
+              'CO': '單邊羊毛面箍', 'CP': '羊毛面箍', 'E': '耳塞',
+              'H': '頭罩', 'P': '防沙眼罩', 'PC': '半掩防沙眼罩',
+              'PS': '單邊半掩防沙眼罩', 'SB': '羊毛額箍', 'SR': '鼻箍',
+              'TT': '綁繫舌帶', 'V': '開縫眼罩', 'VO': '單邊開縫眼罩',
+              'XB': '交叉鼻箍'}
+
+
+def gear_changes(gear):
+    """排位表配備代號：1首次、2重戴、-除去。回傳變動文字清單。"""
+    out = []
+    for tok in str(gear or '').split('/'):
+        m = re.fullmatch(r'([A-Z]+)(1|2|-)?', tok.strip())
+        if not m or not m.group(2):
+            continue
+        name = GEAR_NAMES.get(m.group(1), m.group(1))
+        act = {'1': '首次', '2': '重戴', '-': '除去'}[m.group(2)]
+        out.append(f'{act}{name}')
+    return out
+
+
+def priority_label(priority):
+    """優先參賽次序：+王牌、*獲得優先出賽、數字練馬師次序。"""
+    p = str(priority or '').strip()
+    labels = []
+    if '+' in p:
+        labels.append('王牌')
+    if '*' in p:
+        labels.append('優先出賽')
+    num = re.search(r'\d+', p)
+    if num:
+        labels.append(f'練馬師優先次序{num.group()}')
+    return '、'.join(labels)
+
+
+def signal_badges(r):
+    """王牌/優先出賽權/練馬師次序/配備變動徽章，同評分水位徽章同一區顯示。
+    王牌金底、優先出賽權藍底、練馬師次序2或以上灰底（次序1唔顯示，
+    因為係正常首選；次序2代表同廄有馬排佢前面，部署次選要睇得出）、
+    配備變動紫底。冇呢啲訊號就回傳空清單，唔出徽章。"""
+    out = []
+    p = str(r.get('priority') or '')
+    if '+' in p:
+        out.append(dict(text='王牌', cls='badge-ace'))
+    elif '*' in p:
+        out.append(dict(text='優先出賽權', cls='badge-priority'))
+    else:
+        num = re.search(r'\d+', p)
+        if num and int(num.group()) >= 2:
+            out.append(dict(text=f'練馬師次序{num.group()}', cls='badge-order'))
+    for change in gear_changes(r.get('gear')):
+        out.append(dict(text=f'配備變動：{change}', cls='badge-gear'))
+    return out
+
+
 PP_HEAD = ['場次', '名次', '日期', '馬場/跑道', '途程', '場地', '班次', '檔位',
            '評分', '練馬師', '騎師', '頭馬距離', '賠率', '負磅', '走位',
            '時間', '排位體重', '配備']
@@ -306,6 +362,10 @@ td.l{text-align:left;white-space:normal;min-width:220px}
 .badge-win{background:#c0392b}
 .badge-place{background:#e67e22}
 .badge-equal{background:#f1c40f;color:#5b4a00}
+.badge-ace{background:#d4a017;color:#3d2c00}
+.badge-priority{background:#2471a3}
+.badge-gear{background:#7d3c98}
+.badge-order{background:#7f8c8d}
 .water-note{font-size:12px;color:#778;margin:2px 0 8px}
 tr.season-bar td{background:#0e3a22;color:#fff;font-weight:700;
  text-align:left;padding:5px 8px;letter-spacing:.05em}
@@ -334,6 +394,8 @@ def render(date, venue, race, runners):
              '<p>往績為馬會近三季紀錄，由近至舊；傷病為馬會傷患紀錄頁。'
              '資料整理作觀察用途。評分水位徽章：紅＝低過上次贏馬評分，'
              '橙＝低過上次入位（頭三）評分，黃＝等於水位；往績表底色行係水位來源。'
+             '金＝王牌，藍＝優先出賽權，灰＝練馬師次序2或以上（同廄次選），'
+             '紫＝配備變動。'
              '已排除賽日當日及之後往績。</p><nav>']
     for r in runners:
         parts.append(f'<a href="#h{r["no"]}">{r["no"]} {esc(r["name"])}</a>')
@@ -343,10 +405,12 @@ def render(date, venue, race, runners):
         parts.append(f'<section id="h{r["no"]}">')
         parts.append(f'<h2>{r["no"]}號 {esc(r["name"])}（{esc(r["brand"])}）</h2>')
         badges, sources = waterline_info(r, date)
-        if badges:
+        all_badges = badges + signal_badges(r)
+        if all_badges:
             parts.append('<div>' + ''.join(
                 f'<span class="badge {b["cls"]}">{esc(b["text"])}</span>'
-                for b in badges) + '</div>')
+                for b in all_badges) + '</div>')
+        if badges:
             parts.append('<div class="water-note">水位只係提醒，唔等於保證；'
                          '跌太多可能係狀態下滑。剛跌穿＋上仗接近先最值得留意。</div>')
         starts = eligible_starts(r, date)
@@ -354,7 +418,10 @@ def render(date, venue, race, runners):
             '<div class="meta">'
             f'騎師 {esc(r["jockey"])}｜練馬師 {esc(r["trainer"])}｜'
             f'檔位 {esc(r["draw"])}｜負磅 {esc(r["weight"])}磅｜'
-            f'評分 {esc(r["rating"])}｜配備 {esc(r["gear"] or "--")}<br>'
+            f'評分 {esc(r["rating"])}｜配備 {esc(r["gear"] or "--")}'
+            f'{"（變動：" + esc("、".join(gear_changes(r["gear"]))) + "）" if gear_changes(r["gear"]) else ""}'
+            f'｜優先參賽 {esc(priority_label(r.get("priority")) or "--")}'
+            f'（排位表 {esc(r.get("priority") or "--")}）<br>'
             f'出生地/馬齡 {esc(info.get("出生地 / 馬齡", "--"))}｜'
             f'毛色/性別 {esc(info.get("毛色 / 性別", "--"))}｜'
             f'進口 {esc(info.get("進口類別", "--"))}｜'
@@ -440,7 +507,9 @@ def main():
               '傷病', len(r['vet']),
               '徽章', '；'.join(b['text'] for b in badges) or '冇',
               '試閘', (r['trial']['date'] + ' 第' + r['trial']['place'] + '名 ' + (r['trial']['comment'] or '冇評語')) if r.get('trial') else '冇',
-              '展望', (r['outlook']['racedate'] + ' ' + str(len(r['outlook']['paras'])) + '段') if r.get('outlook') else '冇')
+              '展望', (r['outlook']['racedate'] + ' ' + str(len(r['outlook']['paras'])) + '段') if r.get('outlook') else '冇',
+              '配備變動', '、'.join(gear_changes(r['gear'])) or '冇',
+              '優先', priority_label(r.get('priority')) or '冇')
         time.sleep(0.5)
     with open(outfile, 'w', encoding='utf-8') as f:
         f.write(render(date, venue, race, runners))

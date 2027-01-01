@@ -2,10 +2,12 @@
 """同一場全場馬匹往績＋傷病一頁 HTML。
 
 用法：python3 hkjc_race_page.py 2027/01/01 ST 11 輸出.html
-來源：馬會排位表、馬匹往績頁（近三季）、傷患紀錄頁（ovehorse）。
+來源：馬會排位表、馬匹往績頁（近三季）、傷患紀錄頁（ovehorse）、
+初出馬介紹（new-horse 評語及展望，只涵蓋名單內初出馬）。
 只用標準函式庫；逐匹請求加延遲，節制流量。
 """
 import html as htmlmod
+import json
 import re
 import sys
 import time
@@ -41,6 +43,65 @@ def race_runners(date, venue, race):
                             owner=cs[23], sire=cs[24]))
     out.sort(key=lambda r: r['no'])
     return out
+
+
+
+NEW_HORSE_API = 'https://racing.hkjc.com/contentAsset/api/getNewHorse'
+
+
+def _post_json(url, body):
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode('utf-8'),
+        headers={**H, 'Content-Type': 'application/json',
+                 'Referer': 'https://racing.hkjc.com/zh-hk/local/page/new-horse'})
+    return json.loads(urllib.request.urlopen(req, timeout=30).read().decode('utf-8', 'ignore'))
+
+
+def new_horse_index():
+    """初出馬介紹名單：{brandNo: [(racedate_yyyymmdd, path, raceNo), ...]}，新至舊。
+
+    名單只包初出/新馬（每賽日列出嗰批），唔係全部馬都有；
+    索引日期範圍有限，太舊初出嘅馬會搵唔到。
+    """
+    data = _post_json(NEW_HORSE_API, {'lang': 'zh-hk'}).get('data') or []
+    idx = {}
+    for day in data:
+        for c in day.get('children') or []:
+            brand = ((c.get('brandNo') or {}).get('value') or '').strip()
+            if brand:
+                idx.setdefault(brand, []).append(
+                    (day.get('name') or '', c.get('path') or '',
+                     ((c.get('raceNo') or {}).get('value') or '').strip()))
+    return idx
+
+
+def _html_to_text(h):
+    t = re.sub(r'<br\s*/?>', '\n', h or '', flags=re.I)
+    t = re.sub(r'</(tr|p|div|table|h\d)>', '\n', t, flags=re.I)
+    t = htmlmod.unescape(re.sub(r'<[^>]+>', ' ', t))
+    t = re.sub(r'[ \t\xa0]+', ' ', t)
+    return re.sub(r'\n\s*\n+', '\n', t).strip()
+
+
+def new_horse_outlook(r, date, idx):
+    """攞初出馬介紹「評語及展望」段；冇就回傳 None，唔作。"""
+    rd = date.replace('/', '')
+    cands = [c for c in idx.get(r['brand'], []) if c[0] and c[0] <= rd]
+    if not cands:
+        return None
+    racedate, path, race_no = cands[0]  # 賽日或之前最近一次介紹
+    time.sleep(0.5)
+    resp = _post_json(NEW_HORSE_API,
+                      {'lang': 'zh-hk', 'detail': True, 'path': path, 'date': racedate})
+    rendered = (((resp.get('data') or {}).get('contents') or {}).get('rendered') or '')
+    text = _html_to_text(rendered)
+    m = re.search(r'評語及展望[:：]\s*(.*)$', text, re.S)
+    if not m or not m.group(1).strip():
+        return None
+    asof = re.search(r'資料及評語\(截至([^)]+)\)', text)
+    paras = [x.strip() for x in m.group(1).split('\n') if x.strip()]
+    return dict(racedate=racedate, race_no=race_no,
+                asof=asof.group(1) if asof else '', paras=paras)
 
 
 BT_CACHE = {}
@@ -251,6 +312,9 @@ tr.season-bar td{background:#0e3a22;color:#fff;font-weight:700;
 tr.water-win td{background:#ffe1e1}
 tr.water-place td{background:#ffedd5}
 .none{color:#778}
+.outlook{line-height:1.75;background:#fbfaf3;border:1px solid #e8e2c8;
+ border-radius:8px;padding:8px 12px;margin:8px 0}
+.outlook p{margin:6px 0}
 nav a{display:inline-block;margin:2px;padding:4px 8px;background:#e3eee5;
  border-radius:12px;color:#1e5c38;text-decoration:none}
 """
@@ -313,6 +377,20 @@ def render(date, venue, race, runners):
                 f"評語：{esc(comment_txt)}</div>")
         else:
             parts.append('<div class="meta"><b>最近試閘</b> 冇試閘紀錄。</div>')
+        parts.append('<h3>評語及展望（初出馬介紹）</h3>')
+        o = r.get('outlook')
+        if o:
+            rd = o['racedate']
+            rd_txt = f"{rd[:4]}-{rd[4:6]}-{rd[6:]}" if len(rd) == 8 else rd
+            asof_txt = f"｜資料及評語截至{esc(o['asof'])}" if o['asof'] else ''
+            parts.append(f'<div class="water-note">初出介紹賽日 {esc(rd_txt)}'
+                         f" 第{esc(o['race_no'])}場{asof_txt}；"
+                         '特約供應商製作，非馬會官方資訊。</div>')
+            parts.append('<div class="outlook">' + ''.join(
+                f'<p>{esc(x)}</p>' for x in o['paras']) + '</div>')
+        else:
+            parts.append('<p class="none">冇初出馬介紹評語及展望'
+                         '（名單只涵蓋初出/新馬，索引範圍外或非初出馬冇呢節）。</p>')
         parts.append('<h3>往績（近三季）</h3>')
         if starts:
             parts.append('<div class="wrap"><table><tr>' +
@@ -352,14 +430,17 @@ def render(date, venue, race, runners):
 def main():
     date, venue, race, outfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
     runners = race_runners(date, venue, race)
+    nh_idx = new_horse_index()
     print(f'正選 {len(runners)} 匹')
     for r in runners:
         horse_detail(r, date)
+        r['outlook'] = new_horse_outlook(r, date, nh_idx)
         badges, _ = waterline_info(r, date)
         print(r['no'], r['name'], '往績', len(eligible_starts(r, date)),
               '傷病', len(r['vet']),
               '徽章', '；'.join(b['text'] for b in badges) or '冇',
-              '試閘', (r['trial']['date'] + ' 第' + r['trial']['place'] + '名 ' + (r['trial']['comment'] or '冇評語')) if r.get('trial') else '冇')
+              '試閘', (r['trial']['date'] + ' 第' + r['trial']['place'] + '名 ' + (r['trial']['comment'] or '冇評語')) if r.get('trial') else '冇',
+              '展望', (r['outlook']['racedate'] + ' ' + str(len(r['outlook']['paras'])) + '段') if r.get('outlook') else '冇')
         time.sleep(0.5)
     with open(outfile, 'w', encoding='utf-8') as f:
         f.write(render(date, venue, race, runners))

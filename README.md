@@ -24,3 +24,4 @@ Ivan 賽馬數據程式，布甸協助撰寫。全部只用 Python 標準庫，�
 - `singtao_racing_collect.py` — 星島晨操動態+馬圈快訊收集（--full全文版只供個人閱讀，唔好上載公開repo）
 - `hkjc_syndicates.py` — 馬會註冊團體名單PDF抽取入CSV（需poppler pdftotext）
 - `hkjc_race_page.py` — 同一場全場馬匹往績+傷患+最近試閘一頁HTML，連評分水位徽章同馬季分隔bar
+- `hkjc_db_import.py` — SQLite數據庫匯入，逐個馬房入庫（往績/傷病/試閘/團體），數據庫檔唔入repo

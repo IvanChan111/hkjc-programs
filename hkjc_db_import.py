@@ -9,11 +9,15 @@
   python3 hkjc_db_import.py --racecard 2027/01/01 ST        # 全日
   python3 hkjc_db_import.py --programme                     # 全季賽事編排（預設2026/27）
   python3 hkjc_db_import.py --programme 2026/27
+  python3 hkjc_db_import.py --racereport                    # 今季已跑賽日競賽事件報告（編排表日期）
+  python3 hkjc_db_import.py --racereport 2027/01/01         # 單一賽日
 
 來源：馬會 listbystable（廄內馬名單）、馬匹往績頁（近三季）、
 傷患紀錄頁（ovehorse）、晨操紀錄頁（trackworkresult）＋試閘結果頁（btresult）、
 排位表（racecard，含配備變動同優先參賽次序：+王牌、*優先出賽）、
-今季賽期表（fixture 逐月日曆）＋分級賽頁（補一/二/三級賽名同獎金）。
+今季賽期表（fixture 逐月日曆）＋分級賽頁（補一/二/三級賽名同獎金）、
+競賽事件報告（racereportfull?Date=YYYY/MM/DD，逐賽日一頁；原文只入本地，
+唔上公開 repo。報告或有增補，重跑會更新）。
 編排表 programme_seq 係賽期表分組次序（按班次排列），唔係實際場次；
 race_no 要排位公布先知，編排階段留空，唔好同 race_entries 直接用場次 join。
 只用標準函式庫；逐個請求加 0.5 秒延遲，節制流量。
@@ -62,6 +66,13 @@ CREATE TABLE IF NOT EXISTS race_entries(
   horse_no INTEGER, draw INTEGER, weight INTEGER, jockey TEXT, trainer TEXT,
   gear TEXT, gear_changes TEXT, priority TEXT, priority_label TEXT,
   PRIMARY KEY(race_date, venue, race_no, horse_id));
+CREATE TABLE IF NOT EXISTS race_reports(
+  race_date TEXT, venue TEXT, race_no INTEGER, horse_id TEXT, brand_no TEXT,
+  horse_no INTEGER, place TEXT, draw INTEGER, jockey TEXT,
+  incident_text TEXT, tags TEXT,
+  PRIMARY KEY(race_date, race_no, brand_no));
+CREATE TABLE IF NOT EXISTS sanctions(
+  jockey TEXT, race_date TEXT, race_no INTEGER, type TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS race_programme(
   season TEXT, race_date TEXT, venue TEXT, session TEXT, surface TEXT,
   programme_seq INTEGER, race_no INTEGER, race_name TEXT, race_class TEXT,
@@ -463,6 +474,144 @@ def import_programme(conn, season):
 
 
 
+# ---- 競賽事件報告（racereportfull）----
+REPORT_TAG_RULES = [
+    ('受困', r'受困|未能望空|難以望空|難以推進'),
+    ('受擠迫', r'擠迫|緊迫競跑'),
+    ('勒避', r'勒避|收慢避開|收慢以避'),
+    ('走外疊', r'走外疊|沒有遮擋下'),
+    ('出閘慢', r'出閘[^。]{0,6}(?:慢|笨拙|僅屬一般)|躍出時[^。]{0,6}(?:失蹄|笨拙)|起步緩慢'),
+    ('搶口', r'搶口|搶跑'),
+    ('獸醫異常', r'(?:氣管內有很多血|口內有血|流鼻血|喘鳴|跛行|獸醫檢查[^。]*(?:異常|血|跛))'),
+    ('流鼻血', r'流鼻血|氣管內有很多血'),
+    ('須試閘', r'必須試閘|須試閘'),
+    ('須獸醫檢驗', r'通過獸醫檢驗'),
+    ('表現失望', r'表現令人失望|令人失望的表現|表現難以接受'),
+]
+CN_NUM = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7,
+          '八': 8, '九': 9, '十': 10, '十一': 11, '十二': 12}
+SANCTION_TYPES = ('嚴厲譴責', '譴責', '警告', '停賽', '罰款')
+
+
+def report_tags(text):
+    tags = []
+    for tag, pat in REPORT_TAG_RULES:
+        if tag == '獸醫異常':
+            # 「並無發現任何明顯異常」唔算異常
+            cleaned = re.sub(r'並無發現任何明顯異常之處|無發現任何明顯異常', '', text)
+            if re.search(pat, cleaned):
+                tags.append(tag)
+        elif re.search(pat, text):
+            tags.append(tag)
+    return '、'.join(tags)
+
+
+def _plain_lines(page):
+    text = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', page, flags=re.S)
+    text = htmlmod.unescape(re.sub(r'<[^>]+>', '\n', text))
+    return [re.sub(r'\s+', ' ', x).strip() for x in text.splitlines() if x.strip()]
+
+
+def parse_sanctions(page, iso_date):
+    """重點撮要嘅嚴厲譴責/譴責/警告/停賽/罰款；一般事項段嘅往日處分唔入，
+    避免日期誤植。回傳 [(jockey, race_date, race_no, type, detail)]。"""
+    lines = _plain_lines(page)
+    try:
+        start = lines.index('重點撮要')
+    except ValueError:
+        return []
+    out, cur_type, cur_race = [], None, None
+    for line in lines[start + 1:]:
+        if line.startswith('以上競賽事件報告'):
+            break
+        m = re.match(r'^[一二三四五六七八九十]+、(.+)$', line)
+        if m:
+            head = m.group(1).strip()
+            cur_type = head if head in SANCTION_TYPES else None
+            cur_race = None
+            continue
+        if not cur_type:
+            continue
+        rm = re.fullmatch(r'第([一二三四五六七八九十]+)場', line)
+        if rm:
+            cur_race = CN_NUM.get(rm.group(1))
+            continue
+        if line == '一般事項':
+            cur_race = None
+            continue
+        jm = re.match(r'^(?:見習騎師)?([\u4e00-\u9fff]{2,4})（', line)
+        if jm and ('「' in line or cur_race):
+            out.append((jm.group(1), iso_date, cur_race, cur_type, line))
+    return out
+
+
+def import_racereport_day(conn, iso_date, venue):
+    """單一賽日競賽事件報告入庫；重跑更新（報告或有增補）。"""
+    page = get(BASE + 'racereportfull?Date=' + iso_date.replace('-', '/'))
+    if '沒有相關資料' in page or '競賽事件' not in page:
+        raise ValueError('頁面冇報告資料')
+    brand2id = dict(conn.execute(
+        'SELECT brand_no, horse_id FROM horses WHERE brand_no IS NOT NULL'))
+    # 逐場切分：場次標題「第 N 場 (賽事編號)」
+    chunks = re.split(r'第\s*(\d+)\s*場\s*\(\d+\)', page)
+    rows = []
+    for i in range(1, len(chunks) - 1, 2):
+        race_no, body = int(chunks[i]), chunks[i + 1]
+        for row in re.findall(r'<tr[^>]*>(.*?)</tr>', body, re.S):
+            cs = cells(row)
+            if len(cs) != 7:
+                continue
+            hm = re.match(r'(.+?)\s*\(([A-Z]\d+)\)$', cs[3])
+            if not hm:
+                continue
+            brand = hm.group(2)
+            jockey = re.sub(r'\s*\(-?\d+\)$', '', cs[5]).strip()
+            rows.append((iso_date, venue, race_no, brand2id.get(brand, ''), brand,
+                         _int(cs[1]), cs[0], _int(cs[4]), jockey, cs[6],
+                         report_tags(cs[6])))
+    if not rows:
+        raise ValueError('解析唔到任何馬匹事件行')
+    conn.executemany('INSERT OR REPLACE INTO race_reports VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                     rows)
+    sanctions = parse_sanctions(page, iso_date)
+    conn.execute('DELETE FROM sanctions WHERE race_date=?', (iso_date,))
+    conn.executemany('INSERT INTO sanctions VALUES(?,?,?,?,?)', sanctions)
+    conn.commit()
+    return len(rows), len(sanctions)
+
+
+def import_racereport(conn, single_date=None):
+    """今季已跑賽日逐日入庫：日期由 race_programme 攞（至今日為止）。"""
+    if single_date:
+        iso = single_date.replace('/', '-')
+        v = conn.execute('SELECT venue FROM race_programme WHERE race_date=? LIMIT 1',
+                         (iso,)).fetchone()
+        meetings = [(iso, v[0] if v else '')]
+    else:
+        meetings = conn.execute(
+            'SELECT race_date, venue FROM race_programme WHERE race_date<=? '
+            'GROUP BY race_date, venue ORDER BY race_date',
+            (date.today().isoformat(),)).fetchall()
+        if not meetings:
+            raise SystemExit('race_programme 冇已跑賽日，先跑 --programme')
+    tot_rows = tot_san = 0
+    failures = []
+    for iso, venue in meetings:
+        try:
+            n, ns = import_racereport_day(conn, iso, venue)
+            tot_rows += n
+            tot_san += ns
+            print(f'{iso} {venue} 事件 {n} 行、處分 {ns} 行', flush=True)
+        except Exception as e:
+            failures.append((iso, venue, repr(e)))
+            print(f'{iso} {venue} 失敗：{e!r}', flush=True)
+    print(f'完成：賽日 {len(meetings) - len(failures)}/{len(meetings)}、'
+          f'事件 {tot_rows} 行、處分 {tot_san} 行')
+    if failures:
+        print('失敗清單：', failures)
+    return len(meetings) - len(failures), tot_rows, tot_san, failures
+
+
 def main():
     ap = argparse.ArgumentParser(description='HKJC SQLite 匯入（逐個馬房）')
     ap.add_argument('--stable', help='練馬師中文名，例如 蔡約翰')
@@ -472,14 +621,22 @@ def main():
                          '唔俾場次即全日')
     ap.add_argument('--programme', nargs='?', const='2026/27', metavar='SEASON',
                     help='全季賽事編排入庫，預設 2026/27')
+    ap.add_argument('--racereport', nargs='?', const='', metavar='DATE',
+                    help='競賽事件報告入庫；唔俾日期即今季全部已跑賽日，'
+                         '俾日期（YYYY/MM/DD）即單一賽日')
     ap.add_argument('--db', default=os.path.normpath(DEFAULT_DB), help='數據庫路徑')
     args = ap.parse_args()
-    if not args.stable and not args.csv and not args.racecard and not args.programme:
-        ap.error('要俾 --stable、--csv、--racecard 或 --programme')
+    if not args.stable and not args.csv and not args.racecard and not args.programme and args.racereport is None:
+        ap.error('要俾 --stable、--csv、--racecard、--programme 或 --racereport')
     conn = sqlite3.connect(args.db)
     conn.executescript(SCHEMA)
     if args.programme:
         import_programme(conn, args.programme)
+    if args.racereport is not None:
+        if args.racereport and not re.fullmatch(r'\d{4}/\d{2}/\d{2}',
+                                                args.racereport.replace('-', '/')):
+            ap.error('--racereport 日期格式要 YYYY/MM/DD')
+        import_racereport(conn, args.racereport or None)
     if args.racecard:
         if len(args.racecard) not in (2, 3):
             ap.error('--racecard 要俾：日期 場地 [場次]')
@@ -514,7 +671,7 @@ def main():
         if failures:
             print('失敗清單：', failures)
     for t in ('horses', 'past_performance', 'vet_records', 'trials', 'syndicates',
-              'race_entries', 'race_programme'):
+              'race_entries', 'race_programme', 'race_reports', 'sanctions'):
         print(t, conn.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0])
     conn.close()
 

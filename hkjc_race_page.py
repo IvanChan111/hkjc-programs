@@ -3,11 +3,14 @@
 
 用法：python3 hkjc_race_page.py 2027/01/01 ST 11 輸出.html
 來源：馬會排位表、馬匹往績頁（近三季）、傷患紀錄頁（ovehorse）、
-初出馬介紹（new-horse 評語及展望，只涵蓋名單內初出馬）。
+初出馬介紹（new-horse 評語及展望，只涵蓋名單內初出馬）、
+本地數據庫 race_reports（上仗競賽事件，今季官方賽事報告）。
 只用標準函式庫；逐匹請求加延遲，節制流量。
 """
 import html as htmlmod
 import json
+import os
+import sqlite3
 import re
 import sys
 import time
@@ -44,6 +47,34 @@ def race_runners(date, venue, race):
     out.sort(key=lambda r: r['no'])
     return out
 
+
+
+def race_runners_db(date, venue, race):
+    """排位表過期攞唔到時，用本地數據庫 race_entries 做後備名單。"""
+    db = _db_path()
+    if not db:
+        return []
+    iso = _race_date(date).isoformat()
+    try:
+        con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            'SELECT e.horse_no, e.horse_id, e.draw, e.weight, e.jockey, '
+            'e.trainer, e.gear, e.priority, h.brand_no, h.name_zh, h.owner, '
+            'h.sire, h.rating_current, h.age FROM race_entries e '
+            'LEFT JOIN horses h ON h.horse_id=e.horse_id '
+            'WHERE e.race_date=? AND e.venue=? AND e.race_no=? '
+            'ORDER BY e.horse_no', (iso, venue, race)).fetchall()
+        con.close()
+    except sqlite3.Error:
+        return []
+    return [dict(no=r['horse_no'], name=r['name_zh'] or r['horse_id'],
+                 hid=r['horse_id'], brand=r['brand_no'] or '',
+                 weight=str(r['weight'] or ''), jockey=r['jockey'] or '',
+                 draw=str(r['draw'] or ''), trainer=r['trainer'] or '',
+                 rating=str(r['rating_current'] or ''), age=str(r['age'] or ''),
+                 gear=r['gear'] or '', priority=r['priority'] or '',
+                 owner=r['owner'] or '', sire=r['sire'] or '') for r in rows]
 
 
 NEW_HORSE_API = 'https://racing.hkjc.com/contentAsset/api/getNewHorse'
@@ -340,6 +371,52 @@ def signal_badges(r):
     return out
 
 
+def _db_path():
+    """搵本地數據庫：環境變數 HKJC_DB、程式旁、上一層、預設工作區。"""
+    cands = [os.environ.get('HKJC_DB'),
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hkjc.db'),
+             os.path.expanduser('~/workspace/horse-racing/hkjc.db'),
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hkjc.db')]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def last_race_report(r, date):
+    """上仗競賽事件：以賽日前最近一仗日期為準，按烙號查 race_reports。
+
+    唔直接攞數據庫最新一筆，避免上仗係上季/海外而誤配今季舊仗。
+    回傳 dict 或 None；r['last_start'] 記錄上仗基本資料俾顯示用。
+    """
+    starts = eligible_starts(r, date)
+    if not starts:
+        r['last_start'] = None
+        return None
+    cs = starts[0]
+    d = _start_date(cs[2])
+    r['last_start'] = dict(date=d.isoformat() if d else cs[2], race_no=cs[0],
+                           place=cs[1], venue_course=cs[3], distance=cs[4],
+                           race_class=cs[6], draw=cs[7], jockey=cs[10])
+    if d is None:
+        return None
+    db = _db_path()
+    if not db:
+        return None
+    try:
+        con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            'SELECT race_date, venue, race_no, place, draw, jockey, '
+            'incident_text, tags FROM race_reports '
+            'WHERE brand_no=? AND race_date=? ORDER BY race_no LIMIT 1',
+            (r['brand'], d.isoformat())).fetchone()
+        con.close()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row else None
+
+
 PP_HEAD = ['場次', '名次', '日期', '馬場/跑道', '途程', '場地', '班次', '檔位',
            '評分', '練馬師', '騎師', '頭馬距離', '賠率', '負磅', '走位',
            '時間', '排位體重', '配備']
@@ -366,6 +443,9 @@ td.l{text-align:left;white-space:normal;min-width:220px}
 .badge-priority{background:#2471a3}
 .badge-gear{background:#7d3c98}
 .badge-order{background:#7f8c8d}
+.badge-incident{background:#117a65}
+.incident{line-height:1.75;background:#f2f8f6;border:1px solid #bfe0d6;
+ border-radius:8px;padding:8px 12px;margin:8px 0}
 .water-note{font-size:12px;color:#778;margin:2px 0 8px}
 tr.season-bar td{background:#0e3a22;color:#fff;font-weight:700;
  text-align:left;padding:5px 8px;letter-spacing:.05em}
@@ -395,7 +475,7 @@ def render(date, venue, race, runners):
              '資料整理作觀察用途。評分水位徽章：紅＝低過上次贏馬評分，'
              '橙＝低過上次入位（頭三）評分，黃＝等於水位；往績表底色行係水位來源。'
              '金＝王牌，藍＝優先出賽權，灰＝練馬師次序2或以上（同廄次選），'
-             '紫＝配備變動。'
+             '紫＝配備變動，青＝上仗競賽事件標籤。'
              '已排除賽日當日及之後往績。</p><nav>']
     for r in runners:
         parts.append(f'<a href="#h{r["no"]}">{r["no"]} {esc(r["name"])}</a>')
@@ -444,6 +524,32 @@ def render(date, venue, race, runners):
                 f"評語：{esc(comment_txt)}</div>")
         else:
             parts.append('<div class="meta"><b>最近試閘</b> 冇試閘紀錄。</div>')
+        parts.append('<h3>上仗賽事資料（競賽事件）</h3>')
+        rep = r.get('last_report')
+        ls = r.get('last_start')
+        if ls:
+            parts.append(
+                '<div class="water-note">上仗 '
+                f"{esc(ls['date'])} {esc(ls['venue_course'])} {esc(ls['distance'])}米 "
+                f"{esc(ls['race_class'])}班 賽事編號{esc(ls['race_no'])}｜"
+                f"名次 {esc(ls['place'])}｜檔位 {esc(ls['draw'])}｜騎師 {esc(ls['jockey'])}</div>")
+        if rep:
+            tags = [x for x in re.split(r'[、,，]', rep.get('tags') or '') if x.strip()]
+            if tags:
+                parts.append('<div>' + ''.join(
+                    f'<span class="badge badge-incident">上仗：{esc(x.strip())}</span>'
+                    for x in tags) + '</div>')
+            txt = (rep.get('incident_text') or '').strip()
+            if txt:
+                parts.append(f'<div class="incident">{esc(txt)}</div>')
+            else:
+                parts.append('<p class="none">上仗賽事報告冇競賽事件紀錄。</p>')
+            parts.append('<div class="water-note">來源：馬會官方賽事報告（本地數據庫 race_reports），原文節錄。</div>')
+        elif ls:
+            parts.append('<p class="none">數據庫冇上仗競賽事件紀錄'
+                         '（賽事報告只涵蓋今季，或上仗唔係本地賽事）。</p>')
+        else:
+            parts.append('<p class="none">冇上仗紀錄（可能初出）。</p>')
         parts.append('<h3>評語及展望（初出馬介紹）</h3>')
         o = r.get('outlook')
         if o:
@@ -496,12 +602,13 @@ def render(date, venue, race, runners):
 
 def main():
     date, venue, race, outfile = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-    runners = race_runners(date, venue, race)
+    runners = race_runners(date, venue, race) or race_runners_db(date, venue, race)
     nh_idx = new_horse_index()
     print(f'正選 {len(runners)} 匹')
     for r in runners:
         horse_detail(r, date)
         r['outlook'] = new_horse_outlook(r, date, nh_idx)
+        r['last_report'] = last_race_report(r, date)
         badges, _ = waterline_info(r, date)
         print(r['no'], r['name'], '往績', len(eligible_starts(r, date)),
               '傷病', len(r['vet']),
@@ -509,7 +616,8 @@ def main():
               '試閘', (r['trial']['date'] + ' 第' + r['trial']['place'] + '名 ' + (r['trial']['comment'] or '冇評語')) if r.get('trial') else '冇',
               '展望', (r['outlook']['racedate'] + ' ' + str(len(r['outlook']['paras'])) + '段') if r.get('outlook') else '冇',
               '配備變動', '、'.join(gear_changes(r['gear'])) or '冇',
-              '優先', priority_label(r.get('priority')) or '冇')
+              '優先', priority_label(r.get('priority')) or '冇',
+              '上仗事件', (r['last_report']['tags'] or '冇標籤') if r.get('last_report') else '冇紀錄')
         time.sleep(0.5)
     with open(outfile, 'w', encoding='utf-8') as f:
         f.write(render(date, venue, race, runners))
